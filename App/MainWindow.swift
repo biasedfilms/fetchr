@@ -33,6 +33,14 @@ struct MainWindow: View {
     private enum Tab: String { case queue = "Queue", history = "History" }
 
     var body: some View {
+        interactiveContent
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.clipboardActivated() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in model.clipboardDeactivated() }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in Task { await model.queue.clockChanged() } }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in Task { await model.queue.clockChanged() } }
+    }
+
+    private var windowContent: some View {
         GeometryReader { geometry in
             let compact = geometry.size.width < 560
             let gutter: CGFloat = compact ? 16 : 24
@@ -80,73 +88,81 @@ struct MainWindow: View {
             }
         }
         .toolbarBackground(.hidden, for: .windowToolbar)
-        .sheet(item: $model.review, onDismiss: { focus = .link }) { session in
-            DownloadSheet(model: model, session: session) {
-                input = ""
-                choose(.queue)
+    }
+
+    private var sheets: some View {
+        windowContent
+            .sheet(item: $model.review, onDismiss: { focus = .link }) { session in
+                DownloadSheet(model: model, session: session) {
+                    input = ""
+                    choose(.queue)
+                }
             }
-        }
-        .sheet(item: $detail) { job in
-            DetailSheet(title: job.item.title, rows: jobDetails(job))
-        }
-        .sheet(item: $historyDetail) { record in
-            DetailSheet(title: record.title, rows: [
-                ("File", record.file.lastPathComponent), ("Saved", MediaDisplay.date(record.date)),
-                ("Size", MediaDisplay.bytes(record.bytes)), ("Extras", record.sidecars.map(\.lastPathComponent).joined(separator: ", ")),
-                ("Notes", record.warnings.joined(separator: " "))
-            ])
-        }
-        .alert("Clear download history?", isPresented: $clearHistory) {
-            Button("Clear History", role: .destructive) {
-                model.lastSaved = nil
-                model.notice = nil
-                Task { await model.queue.removeHistory() }
+            .sheet(item: $detail) { job in
+                DetailSheet(title: job.item.title, rows: jobDetails(job))
             }
-            Button("Keep History", role: .cancel) { }
-        } message: { Text("Your media files will stay in place.") }
-        .alert("Cancel download?", isPresented: Binding(get: { cancelJob != nil }, set: { if !$0 { cancelJob = nil } }), presenting: cancelJob) { job in
-            Button("Cancel Download", role: .destructive) { Task { await model.queue.cancel(job.id) } }
-            Button("Keep Download", role: .cancel) { }
-        } message: { job in Text("Any download fragments for “\(job.item.title)” will be removed.") }
-        .alert("Saved file is missing", isPresented: Binding(get: { model.missingFile != nil }, set: { if !$0 { model.missingFile = nil } }), presenting: model.missingFile) { record in
-            Button("Locate File") { model.locateMedia(record) }
-            Button("Remove Record", role: .destructive) { Task { await model.queue.removeHistory(record.id) } }
-            Button("Close", role: .cancel) { }
-        } message: { record in Text(record.file.lastPathComponent) }
-        .quickLookPreview($model.preview)
-        .onChange(of: model.focusRequest) { _, _ in
-            focus = .link
-            Task { @MainActor in
-                await Task.yield()
-                NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+            .sheet(item: $historyDetail) { record in
+                DetailSheet(title: record.title, rows: [
+                    ("File", record.file.lastPathComponent), ("Saved", MediaDisplay.date(record.date)),
+                    ("Size", MediaDisplay.bytes(record.bytes)), ("Extras", record.sidecars.map(\.lastPathComponent).joined(separator: ", ")),
+                    ("Notes", record.warnings.joined(separator: " "))
+                ])
             }
-        }
-        .onKeyPress(.space) {
-            guard focus == nil, let selected, let record = model.snapshot.history.first(where: { $0.id == selected }) else { return .ignored }
-            model.quickLook(record)
-            return .handled
-        }
-        .onExitCommand { if model.review != nil { model.review = nil } else { focus = nil } }
-        .background {
-            WindowInputMonitor {
-                guard model.review == nil, focus != .search else { return false }
-                if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor,
-                   focus != .link { return false }
-                if focus == .link, let text = model.usePasteboard(), text.contains(where: \.isNewline) {
+    }
+
+    private var alerts: some View {
+        sheets
+            .alert("Clear download history?", isPresented: $clearHistory) {
+                Button("Clear History", role: .destructive) {
+                    model.lastSaved = nil
+                    model.notice = nil
+                    Task { await model.queue.removeHistory() }
+                }
+                Button("Keep History", role: .cancel) { }
+            } message: { Text("Your media files will stay in place.") }
+            .alert("Cancel download?", isPresented: Binding(get: { cancelJob != nil }, set: { if !$0 { cancelJob = nil } }), presenting: cancelJob) { job in
+                Button("Cancel Download", role: .destructive) { Task { await model.queue.cancel(job.id) } }
+                Button("Keep Download", role: .cancel) { }
+            } message: { job in Text("Any download fragments for “\(job.item.title)” will be removed.") }
+            .alert("Saved file is missing", isPresented: Binding(get: { model.missingFile != nil }, set: { if !$0 { model.missingFile = nil } }), presenting: model.missingFile) { record in
+                Button("Locate File") { model.locateMedia(record) }
+                Button("Remove Record", role: .destructive) { Task { await model.queue.removeHistory(record.id) } }
+                Button("Close", role: .cancel) { }
+            } message: { record in Text(record.file.lastPathComponent) }
+            .quickLookPreview($model.preview)
+    }
+
+    private var interactiveContent: some View {
+        alerts
+            .onChange(of: model.focusRequest) { _, _ in
+                focus = .link
+                Task { @MainActor in
+                    await Task.yield()
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                }
+            }
+            .onKeyPress(.space) {
+                guard focus == nil, let selected, let record = model.snapshot.history.first(where: { $0.id == selected }) else { return .ignored }
+                model.quickLook(record)
+                return .handled
+            }
+            .onExitCommand { if model.review != nil { model.review = nil } else { focus = nil } }
+            .background {
+                WindowInputMonitor {
+                    guard model.review == nil, focus != .search else { return false }
+                    if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.isFieldEditor,
+                       focus != .link { return false }
+                    if focus == .link, let text = model.usePasteboard(), text.contains(where: \.isNewline) {
+                        input = text
+                        return true
+                    }
+                    guard focus == nil, let text = model.usePasteboard() else { return false }
                     input = text
+                    focus = .link
                     return true
                 }
-                guard focus == nil, let text = model.usePasteboard() else { return false }
-                input = text
-                focus = .link
-                return true
             }
-        }
-        .onDrop(of: [.url, .plainText], isTargeted: $dropTargeted, perform: acceptDrop)
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in model.clipboardActivated() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in model.clipboardDeactivated() }
-        .onReceive(NotificationCenter.default.publisher(for: .NSSystemClockDidChange)) { _ in Task { await model.queue.clockChanged() } }
-        .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in Task { await model.queue.clockChanged() } }
+            .onDrop(of: [.url, .plainText], isTargeted: $dropTargeted, perform: acceptDrop)
     }
 
     private var windowTitle: some View {
