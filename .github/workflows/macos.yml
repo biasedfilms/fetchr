@@ -1,0 +1,34 @@
+name: macOS
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-15-arm64
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check Xcode and install media tools
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install yt-dlp ffmpeg
+      - name: Test core with synthetic media
+        run: swift test
+      - name: Test app and accessibility entry points
+        run: |
+          set -euo pipefail
+          xcodebuild -project fetchr.xcodeproj -scheme fetchr -destination "platform=macOS,arch=$(uname -m)" \
+            -parallel-testing-enabled NO -derivedDataPath build -resultBundlePath build/fetchr.xcresult test
+      - name: Build universal Release and verify bundle
+        run: Scripts/build-local.sh "$RUNNER_TEMP/fetchr-release"
